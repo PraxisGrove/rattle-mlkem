@@ -1,0 +1,8 @@
+module(
+    name = "rattle_mlkem",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_rattle", version = "0.1.0")
+bazel_dep(name = "rattle_crypto", version = "0.1.0")
+bazel_dep(name = "rattle_sha3", version = "0.1.0")

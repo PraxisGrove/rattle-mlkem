@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-mlkem`: NIST FIPS 203 Post-Quantum Module-Lattice Key-Encapsulation Mechanism
+//! (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`) and Hybrid `X25519MLKEM768` in pure Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_crypto::subtle::ct_eq_32;
+use rattle_crypto::x25519::{x25519, x25519_public_key};
+use rattle_sha3::{Shake128, Shake256, sha3_256, sha3_512};
+use std::vec::Vec;
+
+pub const MLKEM_Q: u16 = 3329;
+pub const MLKEM_N: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlKemError {
+    InvalidEncapsulationKeyLength,
+    InvalidEncapsulationKeyModulus,
+    InvalidDecapsulationKeyLength,
+    InvalidDecapsulationKeyHash,
+    InvalidCiphertextLength,
+    LowOrderEcdhShare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlKemParamSet {
+    MlKem512,
+    MlKem768,
+    MlKem1024,
+}
+
+impl MlKemParamSet {
+    pub const fn k(self) -> usize {
+        match self {
+            MlKemParamSet::MlKem512 => 2,
+            MlKemParamSet::MlKem768 => 3,
+            MlKemParamSet::MlKem1024 => 4,
+        }
+    }
+
+    pub const fn eta1(self) -> usize {
+        match self {
+            MlKemParamSet::MlKem512 => 3,
+            MlKemParamSet::MlKem768 | MlKemParamSet::MlKem1024 => 2,
+        }
+    }
+
+    pub const fn eta2(self) -> usize {
+        2
+    }
+
+    pub const fn du(self) -> u32 {
+        match self {
+            MlKemParamSet::MlKem512 | MlKemParamSet::MlKem768 => 10,
+            MlKemParamSet::MlKem1024 => 11,
+        }
+    }
+
+    pub const fn dv(self) -> u32 {
+        match self {
+            MlKemParamSet::MlKem512 | MlKemParamSet::MlKem768 => 4,
+            MlKemParamSet::MlKem1024 => 5,
+        }
+    }
+
+    pub const fn ek_len(self) -> usize {
+        384 * self.k() + 32
+    }
+
+    pub const fn dk_len(self) -> usize {
+        768 * self.k() + 96
+    }
+
+    pub const fn ciphertext_len(self) -> usize {
+        32 * ((self.du() as usize) * self.k() + (self.dv() as usize))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlKemKeyPair {
+    pub params: MlKemParamSet,
+    pub ek: Vec<u8>,
+    pub dk: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Field Z_3329 & FIPS 203 NTT / InvNTT / MultiplyNTTs
+// ---------------------------------------------------------------------------
+
+const fn bitrev7(mut x: usize) -> usize {
+    let mut r = 0usize;
+    let mut i = 0;
+    while i < 7 {
+        r = (r << 1) | (x & 1);
+        x >>= 1;
+        i += 1;
+    }
+    r
+}
+
+const fn mod_pow_q(mut base: u32, mut exp: usize) -> u16 {
+    let mut acc = 1u32;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = (acc * base) % 3329;
+        }
+        base = (base * base) % 3329;
+        exp >>= 1;
+    }
+    acc as u16
+}
+
+const fn compute_zetas() -> [u16; 128] {
+    let mut out = [0u16; 128];
+    let mut k = 0usize;
+    while k < 128 {
+        out[k] = mod_pow_q(17, bitrev7(k));
+        k += 1;
+    }
+    out
+}
+
+const ZETAS: [u16; 128] = compute_zetas();
+const INV_128_MOD_Q: u32 = 3303; // 128 * 3303 == 1 (mod 3329)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Poly {
+    pub coeffs: [u16; MLKEM_N],
+}
+
+impl Default for Poly {
+    fn default() -> Poly {
+        Poly::zero()
+    }
+}
+
+impl Poly {
+    pub const fn zero() -> Poly {
+        Poly {
+            coeffs: [0u16; MLKEM_N],
+        }
+    }
+
+    pub fn add(&self, rhs: &Poly) -> Poly {
+        let mut out = Poly::zero();
+        let mut i = 0;
+        while i < MLKEM_N {
+            let s = (self.coeffs[i] as u32) + (rhs.coeffs[i] as u32);
+            out.coeffs[i] = (if s >= 3329 { s - 3329 } else { s }) as u16;
+            i += 1;
+        }
+        out
+    }
+
+    pub fn sub(&self, rhs: &Poly) -> Poly {
+        let mut out = Poly::zero();
+        let mut i = 0;
+        while i < MLKEM_N {
+            let a = self.coeffs[i] as u32;
+            let b = rhs.coeffs[i] as u32;
+            out.coeffs[i] = (if a >= b { a - b } else { a + 3329 - b }) as u16;
+            i += 1;
+        }
+        out
+    }
+}
+
+#[inline]
+fn fq_mul(a: u16, b: u16) -> u16 {
+    (((a as u32) * (b as u32)) % 3329) as u16
+}
+
+#[inline]
+fn fq_add(a: u16, b: u16) -> u16 {
+    let s = (a as u32) + (b as u32);
+    (if s >= 3329 { s - 3329 } else { s }) as u16
+}
+
+#[inline]
+fn fq_sub(a: u16, b: u16) -> u16 {
+    let av = a as u32;
+    let bv = b as u32;
+    (if av >= bv { av - bv } else { av + 3329 - bv }) as u16
+}
+
+/// FIPS 203 Algorithm 9: `NTT(f)`.
+pub fn ntt(f: &Poly) -> Poly {
+    let mut f_hat = *f;
+    let mut k = 1usize;
+    let mut len = 128usize;
+    while len >= 2 {
+        let mut start = 0usize;
+        while start < 256 {
+            let zeta = ZETAS[k];
+            k += 1;
+            let mut j = start;
+            while j < start + len {
+                let t = fq_mul(zeta, f_hat.coeffs[j + len]);
+                f_hat.coeffs[j + len] = fq_sub(f_hat.coeffs[j], t);
+                f_hat.coeffs[j] = fq_add(f_hat.coeffs[j], t);
+                j += 1;
+            }
+            start += 2 * len;
+        }
+        len >>= 1;
+    }
+    f_hat
+}
+
+/// FIPS 203 Algorithm 10: `NTT^-1(f_hat)`.
+pub fn inv_ntt(f_hat: &Poly) -> Poly {
+    let mut f = *f_hat;
+    let mut k = 127usize;
+    let mut len = 2usize;
+    while len <= 128 {
+        let mut start = 0usize;
+        while start < 256 {
+            let zeta = ZETAS[k];
+            k = k.wrapping_sub(1);
+            let mut j = start;
+            while j < start + len {
+                let t = f.coeffs[j];
+                f.coeffs[j] = fq_add(t, f.coeffs[j + len]);
+                let diff = fq_sub(f.coeffs[j + len], t);
+                f.coeffs[j + len] = fq_mul(zeta, diff);
+                j += 1;
+            }
+            start += 2 * len;
+        }
+        len <<= 1;
+    }
+    let mut i = 0;
+    while i < 256 {
+        f.coeffs[i] = (((f.coeffs[i] as u32) * INV_128_MOD_Q) % 3329) as u16;
+        i += 1;
+    }
+    f
+}
+
+/// FIPS 203 Algorithms 11 & 12: `MultiplyNTTs(f_hat, g_hat)`.
+pub fn multiply_ntts(f_hat: &Poly, g_hat: &Poly) -> Poly {
+    let mut h = Poly::zero();
+    let mut b = 0usize;
+    while b < 64 {
+        let gamma_pos = ZETAS[64 + b];
+        let gamma_neg = 3329 - gamma_pos;
+        let idx0 = 4 * b;
+        let (c0, c1) = base_case_multiply(
+            f_hat.coeffs[idx0],
+            f_hat.coeffs[idx0 + 1],
+            g_hat.coeffs[idx0],
+            g_hat.coeffs[idx0 + 1],
+            gamma_pos,
+        );
+        h.coeffs[idx0] = c0;
+        h.coeffs[idx0 + 1] = c1;
+
+        let idx1 = idx0 + 2;
+        let (d0, d1) = base_case_multiply(
+            f_hat.coeffs[idx1],
+            f_hat.coeffs[idx1 + 1],
+            g_hat.coeffs[idx1],
+            g_hat.coeffs[idx1 + 1],
+            gamma_neg,
+        );
+        h.coeffs[idx1] = d0;
+        h.coeffs[idx1 + 1] = d1;
+        b += 1;
+    }
+    h
+}
+
+#[inline]
+fn base_case_multiply(a0: u16, a1: u16, b0: u16, b1: u16, gamma: u16) -> (u16, u16) {
+    let a1b1_gamma = (((a1 as u64) * (b1 as u64) % 3329) * (gamma as u64)) % 3329;
+    let c0 = (((a0 as u64) * (b0 as u64) + a1b1_gamma) % 3329) as u16;
+    let c1 = (((a0 as u64) * (b1 as u64) + (a1 as u64) * (b0 as u64)) % 3329) as u16;
+    (c0, c1)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compression, ByteEncode / ByteDecode, SampleNTT, SamplePolyCBD
+// ---------------------------------------------------------------------------
+
+/// Constant-time division-free FIPS 203 `Compress_d(x)` for `x in [0, 3328]`, `d in [1, 11]`.
+#[inline]
+pub fn compress_coeff(x: u16, d: u32) -> u16 {
+    let num = ((x as u64) << d) + 1664;
+    let q = (num * 10_321_340) >> 35;
+    (q & ((1u64 << d) - 1)) as u16
+}
+
+/// FIPS 203 `Decompress_d(y)` for `y in [0, 2^d - 1]`, `d in [1, 11]`.
+#[inline]
+pub fn decompress_coeff(y: u16, d: u32) -> u16 {
+    (((3329u32 * (y as u32)) + (1u32 << (d - 1))) >> d) as u16
+}
+
+pub fn compress_poly(p: &Poly, d: u32) -> Poly {
+    let mut out = Poly::zero();
+    let mut i = 0;
+    while i < 256 {
+        out.coeffs[i] = compress_coeff(p.coeffs[i], d);
+        i += 1;
+    }
+    out
+}
+
+pub fn decompress_poly(p: &Poly, d: u32) -> Poly {
+    let mut out = Poly::zero();
+    let mut i = 0;
+    while i < 256 {
+        out.coeffs[i] = decompress_coeff(p.coeffs[i], d);
+        i += 1;
+    }
+    out
+}
+
+/// FIPS 203 Algorithm 5: `ByteEncode_d(F)` (`32 * d` bytes, LSB-first bit packing).
+pub fn byte_encode(p: &Poly, d: u32) -> Vec<u8> {
+    let d_usize = d as usize;
+    let mut out = vec![0u8; 32 * d_usize];
+    let mut bit_idx = 0usize;
+    let mut i = 0usize;
+    while i < 256 {
+        let mut a = p.coeffs[i];
+        let mut j = 0usize;
+        while j < d_usize {
+            let bit = (a & 1) as u8;
+            out[bit_idx >> 3] |= bit << (bit_idx & 7);
+            a >>= 1;
+            bit_idx += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// FIPS 203 Algorithm 6: `ByteDecode_d(B)`.
+pub fn byte_decode(bytes: &[u8], d: u32) -> Poly {
+    let d_usize = d as usize;
+    assert_eq!(bytes.len(), 32 * d_usize);
+    let mut out = Poly::zero();
+    let mut bit_idx = 0usize;
+    let mut i = 0usize;
+    while i < 256 {
+        let mut val = 0u16;
+        let mut j = 0usize;
+        while j < d_usize {
+            let bit = ((bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1) as u16;
+            val |= bit << j;
+            bit_idx += 1;
+            j += 1;
+        }
+        out.coeffs[i] = if d == 12 { val % 3329 } else { val };
+        i += 1;
+    }
+    out
+}
+
+/// Strict `ByteDecode_12` modulus validation required by FIPS 203 §7.2 (`ML-KEM.Encaps`).
+fn byte_decode_12_checked(bytes: &[u8]) -> Result<Poly, MlKemError> {
+    if bytes.len() != 384 {
+        return Err(MlKemError::InvalidEncapsulationKeyLength);
+    }
+    let mut out = Poly::zero();
+    let mut i = 0usize;
+    while i < 128 {
+        let b0 = bytes[3 * i] as u16;
+        let b1 = bytes[3 * i + 1] as u16;
+        let b2 = bytes[3 * i + 2] as u16;
+        let d0 = b0 | ((b1 & 0x0F) << 8);
+        let d1 = (b1 >> 4) | (b2 << 4);
+        if d0 >= 3329 || d1 >= 3329 {
+            return Err(MlKemError::InvalidEncapsulationKeyModulus);
+        }
+        out.coeffs[2 * i] = d0;
+        out.coeffs[2 * i + 1] = d1;
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// FIPS 203 Algorithm 7: `SampleNTT(rho || j || i)` using `SHAKE128`.
+pub fn sample_ntt(rho: &[u8; 32], j_col: u8, i_row: u8) -> Poly {
+    let mut xof = Shake128::new();
+    xof.update(rho);
+    xof.update(&[j_col, i_row]);
+    let mut out = Poly::zero();
+    let mut cnt = 0usize;
+    let mut buf = [0u8; 3];
+    while cnt < 256 {
+        xof.squeeze(&mut buf);
+        let d1 = (buf[0] as u16) | (((buf[1] & 0x0F) as u16) << 8);
+        let d2 = ((buf[1] >> 4) as u16) | ((buf[2] as u16) << 4);
+        if d1 < 3329 {
+            out.coeffs[cnt] = d1;
+            cnt += 1;
+        }
+        if d2 < 3329 && cnt < 256 {
+            out.coeffs[cnt] = d2;
+            cnt += 1;
+        }
+    }
+    out
+}
+
+fn prf_eta(sigma: &[u8; 32], counter: u8, eta: usize) -> Vec<u8> {
+    let mut xof = Shake256::new();
+    xof.update(sigma);
+    xof.update(&[counter]);
+    let mut out = vec![0u8; 64 * eta];
+    xof.squeeze(&mut out);
+    out
+}
+
+/// FIPS 203 Algorithm 8: `SamplePolyCBD_eta(B)` for `eta in {2, 3}`.
+pub fn sample_poly_cbd(bytes: &[u8], eta: usize) -> Poly {
+    let mut out = Poly::zero();
+    if eta == 2 {
+        assert_eq!(bytes.len(), 128);
+        let mut i = 0usize;
+        while i < 128 {
+            let b = bytes[i];
+            let lo = b & 0x0F;
+            let x0 = (lo & 1) + ((lo >> 1) & 1);
+            let y0 = ((lo >> 2) & 1) + ((lo >> 3) & 1);
+            out.coeffs[2 * i] = if x0 >= y0 {
+                (x0 - y0) as u16
+            } else {
+                3329 - ((y0 - x0) as u16)
+            };
+
+            let hi = b >> 4;
+            let x1 = (hi & 1) + ((hi >> 1) & 1);
+            let y1 = ((hi >> 2) & 1) + ((hi >> 3) & 1);
+            out.coeffs[2 * i + 1] = if x1 >= y1 {
+                (x1 - y1) as u16
+            } else {
+                3329 - ((y1 - x1) as u16)
+            };
+            i += 1;
+        }
+    } else {
+        assert_eq!(eta, 3);
+        assert_eq!(bytes.len(), 192);
+        let mut grp = 0usize;
+        while grp < 64 {
+            let w = (bytes[3 * grp] as u32)
+                | ((bytes[3 * grp + 1] as u32) << 8)
+                | ((bytes[3 * grp + 2] as u32) << 16);
+            let mut c = 0usize;
+            while c < 4 {
+                let six = (w >> (6 * c)) & 0x3F;
+                let x = (six & 1) + ((six >> 1) & 1) + ((six >> 2) & 1);
+                let y = ((six >> 3) & 1) + ((six >> 4) & 1) + ((six >> 5) & 1);
+                out.coeffs[4 * grp + c] = if x >= y {
+                    (x - y) as u16
+                } else {
+                    3329 - ((y - x) as u16)
+                };
+                c += 1;
+            }
+            grp += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Internal K-PKE (Algorithms 13, 14, 15)
+// ---------------------------------------------------------------------------
+
+fn kpke_keygen(params: MlKemParamSet, d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let k = params.k();
+    let eta1 = params.eta1();
+
+    // FIPS 203 Algorithm 13 line 1: (rho, sigma) <- G(d || k)
+    let mut g_in = [0u8; 33];
+    g_in[..32].copy_from_slice(d);
+    g_in[32] = k as u8;
+    let g_out = sha3_512(&g_in);
+    let mut rho = [0u8; 32];
+    let mut sigma = [0u8; 32];
+    rho.copy_from_slice(&g_out[..32]);
+    sigma.copy_from_slice(&g_out[32..64]);
+
+    let mut a_hat = vec![vec![Poly::zero(); k]; k];
+    let mut i = 0;
+    while i < k {
+        let mut j = 0;
+        while j < k {
+            a_hat[i][j] = sample_ntt(&rho, j as u8, i as u8);
+            j += 1;
+        }
+        i += 1;
+    }
+
+    let mut counter = 0u8;
+    let mut s_hat = Vec::with_capacity(k);
+    i = 0;
+    while i < k {
+        let s_i = sample_poly_cbd(&prf_eta(&sigma, counter, eta1), eta1);
+        counter += 1;
+        s_hat.push(ntt(&s_i));
+        i += 1;
+    }
+
+    let mut e_hat = Vec::with_capacity(k);
+    i = 0;
+    while i < k {
+        let e_i = sample_poly_cbd(&prf_eta(&sigma, counter, eta1), eta1);
+        counter += 1;
+        e_hat.push(ntt(&e_i));
+        i += 1;
+    }
+
+    let mut ek_pke = Vec::with_capacity(params.ek_len());
+    let mut dk_pke = Vec::with_capacity(384 * k);
+    i = 0;
+    while i < k {
+        let mut acc = Poly::zero();
+        let mut j = 0;
+        while j < k {
+            let prod = multiply_ntts(&a_hat[i][j], &s_hat[j]);
+            acc = acc.add(&prod);
+            j += 1;
+        }
+        let t_hat_i = acc.add(&e_hat[i]);
+        ek_pke.extend_from_slice(&byte_encode(&t_hat_i, 12));
+        dk_pke.extend_from_slice(&byte_encode(&s_hat[i], 12));
+        i += 1;
+    }
+    ek_pke.extend_from_slice(&rho);
+    (ek_pke, dk_pke)
+}
+
+fn kpke_encrypt(
+    params: MlKemParamSet,
+    ek_pke: &[u8],
+    m: &[u8; 32],
+    r: &[u8; 32],
+) -> Result<Vec<u8>, MlKemError> {
+    if ek_pke.len() != params.ek_len() {
+        return Err(MlKemError::InvalidEncapsulationKeyLength);
+    }
+    let k = params.k();
+    let eta1 = params.eta1();
+    let eta2 = params.eta2();
+    let du = params.du();
+    let dv = params.dv();
+
+    let mut t_hat = Vec::with_capacity(k);
+    let mut i = 0;
+    while i < k {
+        t_hat.push(byte_decode_12_checked(&ek_pke[384 * i..384 * (i + 1)])?);
+        i += 1;
+    }
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&ek_pke[384 * k..384 * k + 32]);
+
+    let mut a_hat = vec![vec![Poly::zero(); k]; k];
+    i = 0;
+    while i < k {
+        let mut j = 0;
+        while j < k {
+            a_hat[i][j] = sample_ntt(&rho, j as u8, i as u8);
+            j += 1;
+        }
+        i += 1;
+    }
+
+    let mut counter = 0u8;
+    let mut y_hat = Vec::with_capacity(k);
+    i = 0;
+    while i < k {
+        let y_i = sample_poly_cbd(&prf_eta(r, counter, eta1), eta1);
+        counter += 1;
+        y_hat.push(ntt(&y_i));
+        i += 1;
+    }
+
+    let mut e1 = Vec::with_capacity(k);
+    i = 0;
+    while i < k {
+        e1.push(sample_poly_cbd(&prf_eta(r, counter, eta2), eta2));
+        counter += 1;
+        i += 1;
+    }
+    let e2 = sample_poly_cbd(&prf_eta(r, counter, eta2), eta2);
+
+    let mut ct = Vec::with_capacity(params.ciphertext_len());
+    // u = InvNTT(A_hat^T * y_hat) + e1
+    i = 0;
+    while i < k {
+        let mut acc = Poly::zero();
+        let mut j = 0;
+        while j < k {
+            let prod = multiply_ntts(&a_hat[j][i], &y_hat[j]);
+            acc = acc.add(&prod);
+            j += 1;
+        }
+        let u_i = inv_ntt(&acc).add(&e1[i]);
+        ct.extend_from_slice(&byte_encode(&compress_poly(&u_i, du), du));
+        i += 1;
+    }
+
+    // v = InvNTT(t_hat^T * y_hat) + e2 + Decompress_1(ByteDecode_1(m))
+    let mut v_acc = Poly::zero();
+    let mut j = 0;
+    while j < k {
+        let prod = multiply_ntts(&t_hat[j], &y_hat[j]);
+        v_acc = v_acc.add(&prod);
+        j += 1;
+    }
+    let mu = decompress_poly(&byte_decode(m, 1), 1);
+    let v = inv_ntt(&v_acc).add(&e2).add(&mu);
+    ct.extend_from_slice(&byte_encode(&compress_poly(&v, dv), dv));
+    Ok(ct)
+}
+
+fn kpke_decrypt(params: MlKemParamSet, dk_pke: &[u8], ct: &[u8]) -> [u8; 32] {
+    let k = params.k();
+    let du = params.du();
+    let dv = params.dv();
+    let u_chunk = 32 * (du as usize);
+    let c1_len = u_chunk * k;
+
+    let mut s_dot_u = Poly::zero();
+    let mut i = 0;
+    while i < k {
+        let u_prime_i = decompress_poly(&byte_decode(&ct[i * u_chunk..(i + 1) * u_chunk], du), du);
+        let s_hat_i = byte_decode(&dk_pke[384 * i..384 * (i + 1)], 12);
+        let prod = multiply_ntts(&s_hat_i, &ntt(&u_prime_i));
+        s_dot_u = s_dot_u.add(&prod);
+        i += 1;
+    }
+    let v_prime = decompress_poly(&byte_decode(&ct[c1_len..], dv), dv);
+    let w = v_prime.sub(&inv_ntt(&s_dot_u));
+    let m_vec = byte_encode(&compress_poly(&w, 1), 1);
+    let mut m = [0u8; 32];
+    m.copy_from_slice(&m_vec);
+    m
+}
+
+// ---------------------------------------------------------------------------
+// 4. Public FIPS 203 ML-KEM API (Algorithms 16, 17, 18)
+// ---------------------------------------------------------------------------
+
+/// FIPS 203 Algorithm 16 (`ML-KEM.KeyGen_internal(d, z)`).
+pub fn mlkem_keygen_deterministic(
+    params: MlKemParamSet,
+    d: &[u8; 32],
+    z: &[u8; 32],
+) -> MlKemKeyPair {
+    let (ek, dk_pke) = kpke_keygen(params, d);
+    let h_ek = sha3_256(&ek);
+    let mut dk = Vec::with_capacity(params.dk_len());
+    dk.extend_from_slice(&dk_pke);
+    dk.extend_from_slice(&ek);
+    dk.extend_from_slice(&h_ek);
+    dk.extend_from_slice(z);
+    MlKemKeyPair { params, ek, dk }
+}
+
+/// FIPS 203 Algorithm 17 (`ML-KEM.Encaps_internal(ek, m)`) with §7.2 encapsulation-key validation.
+/// Returns `(shared_secret_32, ciphertext)`.
+pub fn mlkem_encaps_deterministic(
+    params: MlKemParamSet,
+    ek: &[u8],
+    m: &[u8; 32],
+) -> Result<([u8; 32], Vec<u8>), MlKemError> {
+    if ek.len() != params.ek_len() {
+        return Err(MlKemError::InvalidEncapsulationKeyLength);
+    }
+    let h_ek = sha3_256(ek);
+    let mut g_in = [0u8; 64];
+    g_in[..32].copy_from_slice(m);
+    g_in[32..64].copy_from_slice(&h_ek);
+    let g_out = sha3_512(&g_in);
+    let mut shared_k = [0u8; 32];
+    let mut r = [0u8; 32];
+    shared_k.copy_from_slice(&g_out[..32]);
+    r.copy_from_slice(&g_out[32..64]);
+
+    let ct = kpke_encrypt(params, ek, m, &r)?;
+    Ok((shared_k, ct))
+}
+
+/// FIPS 203 Algorithm 18 (`ML-KEM.Decaps_internal(dk, c)`) with §7.3 decapsulation-key validation
+/// and constant-time `J(z || c) = SHAKE256(z || c, 32)` implicit rejection.
+pub fn mlkem_decaps(
+    params: MlKemParamSet,
+    dk: &[u8],
+    ct: &[u8],
+) -> Result<[u8; 32], MlKemError> {
+    if dk.len() != params.dk_len() {
+        return Err(MlKemError::InvalidDecapsulationKeyLength);
+    }
+    if ct.len() != params.ciphertext_len() {
+        return Err(MlKemError::InvalidCiphertextLength);
+    }
+    let k = params.k();
+    let dk_pke = &dk[0..384 * k];
+    let ek_pke = &dk[384 * k..768 * k + 32];
+    let mut h_stored = [0u8; 32];
+    h_stored.copy_from_slice(&dk[768 * k + 32..768 * k + 64]);
+    let z = &dk[768 * k + 64..768 * k + 96];
+
+    // §7.3 Hash check: H(ek_pke) == h_stored, plus ek_pke modulus check inside kpke_encrypt
+    let h_actual = sha3_256(ek_pke);
+    if !ct_eq_32(&h_actual, &h_stored) {
+        return Err(MlKemError::InvalidDecapsulationKeyHash);
+    }
+
+    let m_prime = kpke_decrypt(params, dk_pke, ct);
+    let mut g_in = [0u8; 64];
+    g_in[..32].copy_from_slice(&m_prime);
+    g_in[32..64].copy_from_slice(&h_stored);
+    let g_out = sha3_512(&g_in);
+    let mut k_prime = [0u8; 32];
+    let mut r_prime = [0u8; 32];
+    k_prime.copy_from_slice(&g_out[..32]);
+    r_prime.copy_from_slice(&g_out[32..64]);
+
+    // Implicit rejection key K_bar <- J(z || c) = SHAKE256(z || c, 32)
+    let mut j_xof = Shake256::new();
+    j_xof.update(z);
+    j_xof.update(ct);
+    let mut k_bar = [0u8; 32];
+    j_xof.squeeze(&mut k_bar);
+
+    let c_prime = kpke_encrypt(params, ek_pke, &m_prime, &r_prime)
+        .map_err(|_| MlKemError::InvalidDecapsulationKeyHash)?;
+
+    // Constant-time comparison of ct and c_prime across all bytes
+    let mut diff = 0u8;
+    let mut idx = 0;
+    while idx < ct.len() {
+        diff |= ct[idx] ^ c_prime[idx];
+        idx += 1;
+    }
+    // is_zero = 1 iff diff == 0, mask = 0xFF if equal else 0x00
+    let nz = ((diff as u16).wrapping_add(0xFF) >> 8) as u8; // 1 if diff != 0 else 0
+    let eq_mask = nz.wrapping_sub(1); // 0xFF if diff == 0 else 0x00
+
+    let mut out = [0u8; 32];
+    let mut b = 0;
+    while b < 32 {
+        out[b] = (k_prime[b] & eq_mask) | (k_bar[b] & (!eq_mask));
+        b += 1;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hybrid X25519MLKEM768 (`draft-ietf-tls-ecdhe-mlkem`, Group 0x11EC)
+// ---------------------------------------------------------------------------
+
+pub const X25519_MLKEM768_PUBLIC_LEN: usize = 1184 + 32; // 1216 bytes
+pub const X25519_MLKEM768_CIPHERTEXT_LEN: usize = 1088 + 32; // 1120 bytes
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridX25519MlKem768KeyPair {
+    pub public_share: Vec<u8>, // 1184-byte ML-KEM-768 ek || 32-byte X25519 pk
+    pub mlkem_dk: Vec<u8>,     // 2400 bytes
+    pub x25519_sk: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridEncapsOutput {
+    pub ciphertext_share: Vec<u8>, // 1088-byte ML-KEM-768 ct || 32-byte X25519 eph_pk
+    pub raw_tls13_secret: [u8; 64], // K_mlkem (32) || K_x25519 (32) per draft-ietf-tls-ecdhe-mlkem
+    pub combined_key: [u8; 32],    // SHA3-256("X25519MLKEM768-v1" || K_mlkem || K_x25519 || ct_share)
+}
+
+pub fn x25519_mlkem768_keygen(
+    mlkem_d: &[u8; 32],
+    mlkem_z: &[u8; 32],
+    x25519_sk: &[u8; 32],
+) -> HybridX25519MlKem768KeyPair {
+    let kp = mlkem_keygen_deterministic(MlKemParamSet::MlKem768, mlkem_d, mlkem_z);
+    let x_pk = x25519_public_key(x25519_sk);
+    let mut public_share = Vec::with_capacity(X25519_MLKEM768_PUBLIC_LEN);
+    public_share.extend_from_slice(&kp.ek);
+    public_share.extend_from_slice(&x_pk);
+    HybridX25519MlKem768KeyPair {
+        public_share,
+        mlkem_dk: kp.dk,
+        x25519_sk: *x25519_sk,
+    }
+}
+
+pub fn x25519_mlkem768_encaps(
+    peer_public_share: &[u8],
+    mlkem_m: &[u8; 32],
+    eph_x25519_sk: &[u8; 32],
+) -> Result<HybridEncapsOutput, MlKemError> {
+    if peer_public_share.len() != X25519_MLKEM768_PUBLIC_LEN {
+        return Err(MlKemError::InvalidEncapsulationKeyLength);
+    }
+    let peer_ek = &peer_public_share[..1184];
+    let mut peer_x_pk = [0u8; 32];
+    peer_x_pk.copy_from_slice(&peer_public_share[1184..1216]);
+
+    let (k_mlkem, ct_mlkem) = mlkem_encaps_deterministic(MlKemParamSet::MlKem768, peer_ek, mlkem_m)?;
+    let eph_x_pk = x25519_public_key(eph_x25519_sk);
+    let k_x25519 = x25519(eph_x25519_sk, &peer_x_pk);
+    if ct_eq_32(&k_x25519, &[0u8; 32]) {
+        return Err(MlKemError::LowOrderEcdhShare);
+    }
+
+    let mut ciphertext_share = Vec::with_capacity(X25519_MLKEM768_CIPHERTEXT_LEN);
+    ciphertext_share.extend_from_slice(&ct_mlkem);
+    ciphertext_share.extend_from_slice(&eph_x_pk);
+
+    let mut raw_tls13_secret = [0u8; 64];
+    raw_tls13_secret[..32].copy_from_slice(&k_mlkem);
+    raw_tls13_secret[32..64].copy_from_slice(&k_x25519);
+
+    let combined_key = derive_hybrid_key(&raw_tls13_secret, &ciphertext_share);
+    Ok(HybridEncapsOutput {
+        ciphertext_share,
+        raw_tls13_secret,
+        combined_key,
+    })
+}
+
+pub fn x25519_mlkem768_decaps(
+    kp: &HybridX25519MlKem768KeyPair,
+    ciphertext_share: &[u8],
+) -> Result<([u8; 64], [u8; 32]), MlKemError> {
+    if ciphertext_share.len() != X25519_MLKEM768_CIPHERTEXT_LEN {
+        return Err(MlKemError::InvalidCiphertextLength);
+    }
+    let ct_mlkem = &ciphertext_share[..1088];
+    let mut eph_x_pk = [0u8; 32];
+    eph_x_pk.copy_from_slice(&ciphertext_share[1088..1120]);
+
+    let k_mlkem = mlkem_decaps(MlKemParamSet::MlKem768, &kp.mlkem_dk, ct_mlkem)?;
+    let k_x25519 = x25519(&kp.x25519_sk, &eph_x_pk);
+    if ct_eq_32(&k_x25519, &[0u8; 32]) {
+        return Err(MlKemError::LowOrderEcdhShare);
+    }
+
+    let mut raw_tls13_secret = [0u8; 64];
+    raw_tls13_secret[..32].copy_from_slice(&k_mlkem);
+    raw_tls13_secret[32..64].copy_from_slice(&k_x25519);
+    let combined_key = derive_hybrid_key(&raw_tls13_secret, ciphertext_share);
+    Ok((raw_tls13_secret, combined_key))
+}
+
+fn derive_hybrid_key(raw64: &[u8; 64], ct_share: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(17 + 64 + ct_share.len());
+    buf.extend_from_slice(b"X25519MLKEM768-v1");
+    buf.extend_from_slice(raw64);
+    buf.extend_from_slice(ct_share);
+    sha3_256(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rattle_crypto::encoding::{decode_hex, encode_hex};
+
+    fn hex32(h: &str) -> [u8; 32] {
+        let v = decode_hex(&h.to_ascii_lowercase()).unwrap();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&v);
+        out
+    }
+
+    #[test]
+    fn ntt_inv_ntt_and_negacyclic_convolution_identity() {
+        let mut a = Poly::zero();
+        let mut b = Poly::zero();
+        let mut i = 0;
+        while i < 256 {
+            a.coeffs[i] = ((i * 73 + 19) % 3329) as u16;
+            b.coeffs[i] = ((i * 151 + 2027) % 3329) as u16;
+            i += 1;
+        }
+        assert_eq!(inv_ntt(&ntt(&a)), a);
+
+        // Compare InvNTT(MultiplyNTTs(NTT(a), NTT(b))) with schoolbook mod (X^256 + 1, 3329)
+        let fast = inv_ntt(&multiply_ntts(&ntt(&a), &ntt(&b)));
+        let mut school = [0i64; 256];
+        let mut u = 0;
+        while u < 256 {
+            let mut v = 0;
+            while v < 256 {
+                let prod = (a.coeffs[u] as i64) * (b.coeffs[v] as i64);
+                if u + v < 256 {
+                    school[u + v] = (school[u + v] + prod) % 3329;
+                } else {
+                    school[u + v - 256] = (school[u + v - 256] - prod).rem_euclid(3329);
+                }
+                v += 1;
+            }
+            u += 1;
+        }
+        i = 0;
+        while i < 256 {
+            assert_eq!(fast.coeffs[i], school[i] as u16);
+            i += 1;
+        }
+
+        // Verify division-free Compress_d matches exact rounding for all d and all x in 0..3329
+        for &d in &[1u32, 4, 5, 10, 11] {
+            let mut x = 0u16;
+            while x < 3329 {
+                let exact = ((((x as u32) << d) + 1664) / 3329) & ((1u32 << d) - 1);
+                assert_eq!(compress_coeff(x, d), exact as u16);
+                x += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn nist_acvp_fips203_official_keygen_vectors_512_768_1024() {
+        // Official NIST ACVP-Server ML-KEM-keyGen-FIPS203 tcId=1 for ML-KEM-512, ML-KEM-768, ML-KEM-1024
+        let kp512 = mlkem_keygen_deterministic(
+            MlKemParamSet::MlKem512,
+            &hex32("65C47C5081A788044013AEBD3F969BB255F31333E028C5EA76AEB049BA086A67"),
+            &hex32("F79E9F443EA5C7A8E687AB79CF36AC521F40B777BB09730508BAF649506E8CEC"),
+        );
+        assert_eq!(kp512.ek.len(), 800);
+        assert_eq!(kp512.dk.len(), 1632);
+        assert_eq!(
+            encode_hex(&kp512.ek[..32]),
+            "4d950824ea67cef08856f0172eac026e02c713b476cdd768ff07c838f36a65c8"
+        );
+        assert_eq!(
+            encode_hex(&sha3_256(&kp512.ek)),
+            "a40cee75ef2579d6967434938ec07aea908da0071f2bf67055db084ca0243099"
+        );
+
+        let kp768 = mlkem_keygen_deterministic(
+            MlKemParamSet::MlKem768,
+            &hex32("662F991D44C84D2580DD89393968EC2DDD33B905195C3596EC5293CD714F78CB"),
+            &hex32("C843F5583D31B7593C28859DA3A127764D124352B6A7CC5B87D74FFC22894E05"),
+        );
+        assert_eq!(kp768.ek.len(), 1184);
+        assert_eq!(kp768.dk.len(), 2400);
+        assert_eq!(
+            encode_hex(&kp768.ek[..32]),
+            "7ca3a46e7b9ac463825e3c21a1d15a8044536999c8150218a945c7e9e3b8fe5b"
+        );
+        assert_eq!(
+            encode_hex(&sha3_256(&kp768.ek)),
+            "fc9cb40f71a8c3d42287012fa224bba234ce4ca619b72a9a5641e610ebb871e5"
+        );
+
+        let kp1024 = mlkem_keygen_deterministic(
+            MlKemParamSet::MlKem1024,
+            &hex32("7C8871D318C2C067887104C7E51C86D10F91CE1EBBFDC1C05584468E878D1114"),
+            &hex32("EF0634E59C78932B723A17FD4053A08B61CEAA9ABEF3B2B16E0D4BABEE33A2A0"),
+        );
+        assert_eq!(kp1024.ek.len(), 1568);
+        assert_eq!(kp1024.dk.len(), 3168);
+        assert_eq!(
+            encode_hex(&kp1024.ek[..32]),
+            "64a181a66902d2e288fb985f3eb5b22951977f1c2d220b07bcf94488aac1d3ea"
+        );
+        assert_eq!(
+            encode_hex(&sha3_256(&kp1024.ek)),
+            "7317f1a84d2704463868105b28de355928f470034babb4002af8db751a5b20a0"
+        );
+    }
+
+    #[test]
+    fn encap_decap_implicit_rejection_modulus_check_and_hybrid_x25519_mlkem768() {
+        for params in [
+            MlKemParamSet::MlKem512,
+            MlKemParamSet::MlKem768,
+            MlKemParamSet::MlKem1024,
+        ] {
+            let d = [0x42u8; 32];
+            let z = [0x99u8; 32];
+            let m = [0xA5u8; 32];
+            let kp = mlkem_keygen_deterministic(params, &d, &z);
+            let (k_enc, ct) = mlkem_encaps_deterministic(params, &kp.ek, &m).unwrap();
+            assert_eq!(ct.len(), params.ciphertext_len());
+            let k_dec = mlkem_decaps(params, &kp.dk, &ct).unwrap();
+            assert_eq!(k_enc, k_dec);
+
+            // Tampered ciphertext MUST trigger implicit rejection J(z || c) = SHAKE256(z || c, 32)
+            let mut bad_ct = ct.clone();
+            bad_ct[0] ^= 0x01;
+            let k_rej = mlkem_decaps(params, &kp.dk, &bad_ct).unwrap();
+            assert_ne!(k_rej, k_enc);
+            let mut expected_rej = [0u8; 32];
+            let mut xof = Shake256::new();
+            xof.update(&z);
+            xof.update(&bad_ct);
+            xof.squeeze(&mut expected_rej);
+            assert_eq!(k_rej, expected_rej);
+
+            // Invalid ek with out-of-range 12-bit coefficient 0xFFF (>= 3329) MUST fail §7.2 check
+            let mut bad_ek = kp.ek.clone();
+            bad_ek[0] = 0xFF;
+            bad_ek[1] |= 0x0F;
+            assert_eq!(
+                mlkem_encaps_deterministic(params, &bad_ek, &m),
+                Err(MlKemError::InvalidEncapsulationKeyModulus)
+            );
+        }
+
+        // Hybrid X25519MLKEM768 roundtrip
+        let server = x25519_mlkem768_keygen(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        assert_eq!(server.public_share.len(), X25519_MLKEM768_PUBLIC_LEN);
+        let enc = x25519_mlkem768_encaps(&server.public_share, &[0x44; 32], &[0x55; 32]).unwrap();
+        assert_eq!(enc.ciphertext_share.len(), X25519_MLKEM768_CIPHERTEXT_LEN);
+        let (raw64, combined32) = x25519_mlkem768_decaps(&server, &enc.ciphertext_share).unwrap();
+        assert_eq!(raw64, enc.raw_tls13_secret);
+        assert_eq!(combined32, enc.combined_key);
+    }
+}
