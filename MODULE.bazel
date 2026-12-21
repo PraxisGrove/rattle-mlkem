@@ -1,8 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-mlkem: Pure-Rattle extended standard library package."""
+
 module(
     name = "rattle_mlkem",
     version = "0.1.0",
 )
 
-bazel_dep(name = "rules_rattle", version = "0.1.0")
-bazel_dep(name = "rattle_crypto", version = "0.1.0")
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
 bazel_dep(name = "rattle_sha3", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_bigint",
+    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
+    remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)
+
+git_override(
+    module_name = "rattle_sha3",
+    commit = "5333df95e9cfc108fa3cd2095586d6d07a2e74ae",
+    remote = "https://github.com/PraxisGrove/rattle-sha3.git",
+)

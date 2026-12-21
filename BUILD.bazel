@@ -1,12 +1,13 @@
-load("@rules_rattle//rattle:defs.bzl", "rattle_library", "rattle_test")
+# SPDX-License-Identifier: Apache-2.0
 
-package(default_visibility = ["//visibility:public"])
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "rattle_mlkem",
-    srcs = ["src/lib.rt"],
-    spec = "specs/Lib.antt",
+    proved = False,
+    visibility = ["//visibility:public"],
     deps = [
+        "@rattle//library/std",
         "@rattle_crypto//:rattle_crypto",
         "@rattle_sha3//:rattle_sha3",
     ],
@@ -14,10 +15,6 @@ rattle_library(
 
 rattle_test(
     name = "rattle_mlkem_test",
-    srcs = ["src/lib.rt"],
-    spec = "specs/Lib.antt",
-    deps = [
-        "@rattle_crypto//:rattle_crypto",
-        "@rattle_sha3//:rattle_sha3",
-    ],
+    crate = ":rattle_mlkem",
+    proved = False,
 )

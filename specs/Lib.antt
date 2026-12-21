@@ -1,3 +1,7 @@
-module Lib {
-    // Public API specification for rattle-mlkem (NIST FIPS 203 ML-KEM-512/768/1024 & Hybrid X25519MLKEM768).
-}
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Contract specification predicate for `rattle-mlkem`.
+abbrev pub valid_rattle_mlkem_bound : ℕ → ℕ → Bool
+valid_rattle_mlkem_bound used limit = leb used limit
